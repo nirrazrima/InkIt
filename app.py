@@ -302,6 +302,82 @@ class Project:
         # User frame-rate override (None = use the media's own rate)
         self.fps_override: float | None = None
         self.native_fps: float = 24.0
+        # Non-destructive non-linear cut segments: list of 0-based inclusive (start, end)
+        self.trim_cuts: list[tuple[int, int]] = []
+        self.draft_cuts: list[tuple[int, int]] = []
+
+    def _clamped_cuts(self, cuts: list[tuple[int, int]] | None = None) -> list[tuple[int, int]]:
+        last = max(self.frame_count - 1, 0)
+        out: list[tuple[int, int]] = []
+        for a, b in (self.trim_cuts if cuts is None else cuts):
+            ca = max(0, min(int(a), last))
+            cb = max(ca, min(int(b), last))
+            out.append((ca, cb))
+        return out
+
+    def is_trimmed(self) -> bool:
+        """True when one or more non-destructive cut segments are active."""
+        return self.frame_count > 0 and bool(self.trim_cuts)
+
+    def active_range(self) -> tuple[int, int]:
+        """0-based inclusive (start, end) of the active range (or first..last)."""
+        last = max(self.frame_count - 1, 0)
+        cuts = self._clamped_cuts()
+        if len(cuts) == 1:
+            return cuts[0]
+        if cuts:
+            return min(a for a, _ in cuts), max(b for _, b in cuts)
+        return 0, last
+
+    def timeline_length(self) -> int:
+        """Total frames in the active (trimmed or full) timeline."""
+        if self.frame_count <= 0:
+            return 0
+        cuts = self._clamped_cuts()
+        if not cuts:
+            return int(self.frame_count)
+        return sum(b - a + 1 for a, b in cuts)
+
+    def timeline_to_source(self, tl_idx: int) -> int:
+        """Maps 0-based virtual timeline index to 0-based source frame index."""
+        last = max(self.frame_count - 1, 0)
+        cuts = self._clamped_cuts()
+        if not cuts:
+            return max(0, min(int(tl_idx), last))
+        idx = max(0, int(tl_idx))
+        offset = 0
+        for a, b in cuts:
+            seg_len = b - a + 1
+            if idx < offset + seg_len:
+                return a + (idx - offset)
+            offset += seg_len
+        return cuts[-1][1]
+
+    def source_to_timeline(self, src_idx: int) -> int | None:
+        """Returns the first 0-based virtual timeline index containing `src_idx`, or None."""
+        cuts = self._clamped_cuts()
+        if not cuts:
+            last = max(self.frame_count - 1, 0)
+            return max(0, min(int(src_idx), last))
+        offset = 0
+        for a, b in cuts:
+            if a <= src_idx <= b:
+                return offset + (src_idx - a)
+            offset += b - a + 1
+        return None
+
+    def active_cut_at(self, tl_idx: int) -> tuple[int, tuple[int, int]] | None:
+        """Returns (cut_index, (start, end)) for virtual timeline index `tl_idx`."""
+        cuts = self._clamped_cuts()
+        if not cuts:
+            return None
+        offset = 0
+        for i, (a, b) in enumerate(cuts):
+            seg_len = b - a + 1
+            if tl_idx < offset + seg_len:
+                return i, (a, b)
+            offset += seg_len
+        return len(cuts) - 1, cuts[-1]
 
     def notes_at(self, f: int) -> list[dict]:
         """Typed notes whose frame range covers frame `f`."""
@@ -337,7 +413,7 @@ class Project:
                 "points": [{"x": p.x, "y": p.y, "p": p.p} for p in s.points],
             }
 
-        return {
+        out = {
             "video": self.path,
             "fps": self.fps,
             "frame_count": self.frame_count,
@@ -351,6 +427,11 @@ class Project:
                 for n in self.text_notes
             ],
         }
+        if self.is_trimmed():
+            out["trim_cuts"] = [[int(a), int(b)] for a, b in self._clamped_cuts()]
+        if self.draft_cuts and self.draft_cuts != self._clamped_cuts():
+            out["draft_cuts"] = [[int(a), int(b)] for a, b in self._clamped_cuts(self.draft_cuts)]
+        return out
 
     def load_json(self, data: dict, scene_dir: Path | None = None) -> None:
         self.strokes.clear()
@@ -374,6 +455,28 @@ class Project:
         # Older scenes may carry "start_frame": ignored — the first frame is always 1
         fo = data.get("fps_override")
         self.fps_override = float(fo) if fo else None
+        def _parse_cuts(raw: object) -> list[tuple[int, int]]:
+            parsed: list[tuple[int, int]] = []
+            if isinstance(raw, list):
+                for pair in raw:
+                    try:
+                        a, b = int(pair[0]), int(pair[1])
+                        parsed.append((min(a, b), max(a, b)))
+                    except (TypeError, ValueError, IndexError):
+                        continue
+            return parsed
+
+        self.trim_cuts = _parse_cuts(data.get("trim_cuts"))
+        if not self.trim_cuts and not isinstance(data.get("trim_cuts"), list):
+            ts, te = data.get("trim_start"), data.get("trim_end")
+            if ts is not None and te is not None:
+                try:
+                    a, b = int(ts), int(te)
+                    self.trim_cuts = [(min(a, b), max(a, b))]
+                except (TypeError, ValueError):
+                    pass
+        raw_draft = data.get("draft_cuts")
+        self.draft_cuts = _parse_cuts(raw_draft) if isinstance(raw_draft, list) else list(self.trim_cuts)
         self.text_notes = []
         for n in data.get("text_notes", []) or []:
             try:
@@ -841,7 +944,6 @@ DEFAULT_SHORTCUTS: dict[str, str] = {
     "clear_overlay": "Ctrl+Shift+Delete",
     # -- Tools --------------------------------------------------------
     "pen": "B",
-    "eraser": "E",
     "overlay": "Alt+O",
     "brush_smaller": "[",
     "brush_larger": "]",
@@ -851,8 +953,11 @@ DEFAULT_SHORTCUTS: dict[str, str] = {
     "zoom_mode": "Z",
     "pan_mode": "X",
     "reset_view": "Ctrl+0",
+    "flip_h": "F",
+    "flip_v": "Shift+F",
     "onion": "O",
     "frame_overlay": "Ctrl+Shift+H",
+    "always_on_top": "Ctrl+Shift+A",
     "queue_panel": "Ctrl+L",
     "time_mode": "Ctrl+T",
     "goto_frame": "Ctrl+G",
@@ -863,6 +968,7 @@ DEFAULT_SHORTCUTS: dict[str, str] = {
     "open_sequence": "Ctrl+Alt+O",
     "add_note": "N",
     "notes_panel": "Ctrl+Shift+N",
+    "trim_timeline": "Ctrl+Shift+K",
     "export_review": "Ctrl+Shift+R",
     "show_thumbs": "Ctrl+Shift+T",
     "settings": "Ctrl+,",
@@ -893,7 +999,6 @@ ACTION_LABELS: dict[str, str] = {
     "clear_frame": "Clear frame",
     "clear_overlay": "Clear overlay layer",
     "pen": "Pen ↔ Eraser (toggle)",
-    "eraser": "Eraser tool",
     "overlay": "Overlay layer on/off",
     "brush_smaller": "Smaller brush",
     "brush_larger": "Larger brush",
@@ -902,8 +1007,11 @@ ACTION_LABELS: dict[str, str] = {
     "zoom_mode": "View nav on/off",
     "pan_mode": "View nav on/off",
     "reset_view": "Reset zoom & pan",
+    "flip_h": "Flip horizontal (Left / Right)",
+    "flip_v": "Flip vertical (Up / Down)",
     "onion": "Onion skin",
     "frame_overlay": "Frame counter overlay",
+    "always_on_top": "Always on Top",
     "queue_panel": "Shot list",
     "time_mode": "Frames / time display",
     "goto_frame": "Go to frame…",
@@ -914,6 +1022,7 @@ ACTION_LABELS: dict[str, str] = {
     "open_sequence": "Open image sequence…",
     "add_note": "Add note…",
     "notes_panel": "Review Notes panel",
+    "trim_timeline": "Cut / Trim timeline…",
     "export_review": "Export review sheet…",
     "show_thumbs": "Show thumbnails",
     "settings": "Settings…",
@@ -943,7 +1052,6 @@ ACTION_DESCRIPTIONS: dict[str, str] = {
     "clear_frame": "Erase all drawings on this frame",
     "clear_overlay": "Erase all marks on the always-visible overlay layer",
     "pen": "Toggle between pen and eraser — [ and ] resize the brush",
-    "eraser": "Select the eraser tool",
     "overlay": "Toggle the overlay layer — marks stay visible on every frame",
     "brush_smaller": "Decrease brush size",
     "brush_larger": "Increase brush size",
@@ -952,8 +1060,11 @@ ACTION_DESCRIPTIONS: dict[str, str] = {
     "zoom_mode": "Toggle View nav — middle-drag pans, right-drag zooms, double-click resets",
     "pan_mode": "Toggle View nav — middle-drag pans, right-drag zooms, double-click resets",
     "reset_view": "Reset zoom & pan to fit",
+    "flip_h": "Mirror canvas horizontally (Left ↔ Right)",
+    "flip_v": "Mirror canvas vertically (Up ↕ Down)",
     "onion": "Ghost nearby drawings for reference",
     "frame_overlay": "Frame counter badge in the canvas corner",
+    "always_on_top": "Keep the InkIt window above all other windows",
     "queue_panel": "Show or hide the shot list panel",
     "time_mode": "Switch timeline between frames and timecode",
     "goto_frame": "Type a frame number to jump to",
@@ -964,6 +1075,7 @@ ACTION_DESCRIPTIONS: dict[str, str] = {
     "open_sequence": "Open a numbered PNG / JPG / EXR / TIFF sequence as a clip",
     "add_note": "Add a typed note on the current frame or a frame range",
     "notes_panel": "Show / hide the typed review notes sidebar",
+    "trim_timeline": "Non-destructively trim the timeline to a frame range (or cancel to restore full clip)",
     "export_review": "Export typed notes + drawn frames as CSV and an HTML sheet with thumbnails",
     "show_thumbs": "Show or hide shot list thumbnails",
     "settings": "Open the settings dialog",
@@ -996,6 +1108,9 @@ BUTTON_ACTION_KEYS: dict[str, str] = {
     "btn_prev_draw": "prev_drawing",
     "btn_next_draw": "next_drawing",
     "btn_loop": "toggle_loop",
+    "btn_trim": "trim_timeline",
+    "btn_flip_h": "flip_h",
+    "btn_flip_v": "flip_v",
     "btn_q_thumbs": "show_thumbs",
 }
 
@@ -1004,11 +1119,11 @@ BUTTON_ACTION_KEYS: dict[str, str] = {
 # dynamic restylers; canvas painting reads the same values via Canvas.theme.
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
-        "bg": "#1a1a1c", "panel": "#111114", "wrap": "#232329",
-        "card": "#2a2a30", "card_hover": "#35353c",
-        "border": "#3a3a42", "sep": "#4a4a55",
-        "list_bg": "#16161a", "text": "#eeeeee", "subtext": "#bbbbbb",
-        "muted": "#888888", "accent": "#3d5afe",
+        "bg": "#111318", "panel": "#181b21", "wrap": "#1e222a",
+        "card": "#242832", "card_hover": "#2e3340",
+        "border": "#2a2f3d", "sep": "#343a4a",
+        "list_bg": "#14171d", "text": "#e6e9f2", "subtext": "#a5acc0",
+        "muted": "#6c7387", "accent": "#3b66f5",
     },
     "light": {
         "bg": "#f2f2f5", "panel": "#fafafc", "wrap": "#e9e9ee",
@@ -3120,6 +3235,42 @@ def make_tool_icon(kind: str, on: bool = True) -> QIcon:
         p.drawRect(QRectF(24, 9, 2, 3))
         p.drawRect(QRectF(24, 15, 2, 3))
         p.drawRect(QRectF(24, 21, 2, 3))
+    elif kind == "trim":
+        # Scissors icon for non-destructive timeline Cut / Trim
+        p.drawEllipse(QRectF(5, 6, 7, 7))
+        p.drawEllipse(QRectF(5, 19, 7, 7))
+        p.drawLine(QPointF(11.5, 11), QPointF(26, 22))
+        p.drawLine(QPointF(11.5, 21), QPointF(26, 10))
+    elif kind == "sidebar_left":
+        # Antigravity-style left sidebar toggle (filled panel when active)
+        p.drawRoundedRect(QRectF(4, 6, 24, 20), 3.5, 3.5)
+        p.drawLine(QPointF(12, 6), QPointF(12, 26))
+        if on:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(6, 8, 4.5, 16), 1.5, 1.5)
+    elif kind == "sidebar_right":
+        # Antigravity-style right sidebar toggle (filled panel when active)
+        p.drawRoundedRect(QRectF(4, 6, 24, 20), 3.5, 3.5)
+        p.drawLine(QPointF(20, 6), QPointF(20, 26))
+        if on:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(21.5, 8, 4.5, 16), 1.5, 1.5)
+    elif kind == "flip_h":
+        # Mirror left/right across a vertical center axis
+        p.drawLine(QPointF(16, 5), QPointF(16, 27))
+        p.setBrush(col)
+        p.drawPolygon([QPointF(12, 9), QPointF(5, 16), QPointF(12, 23)])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon([QPointF(20, 9), QPointF(27, 16), QPointF(20, 23)])
+    elif kind == "flip_v":
+        # Mirror up/down across a horizontal center axis
+        p.drawLine(QPointF(5, 16), QPointF(27, 16))
+        p.setBrush(col)
+        p.drawPolygon([QPointF(9, 12), QPointF(16, 5), QPointF(23, 12)])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon([QPointF(9, 20), QPointF(16, 27), QPointF(23, 20)])
     p.end()
     return QIcon(pm)
 
@@ -3207,6 +3358,7 @@ ICON_NAMES: dict[str, str] = {
     "shot_prev": "Previous shot in the shot list",
     "shot_next": "Next shot in the shot list",
     "overlay": "Overlay layer toggle (always-visible arcs / marks)",
+    "trim": "Cut / Trim timeline (non-linear)",
 }
 
 
@@ -3450,6 +3602,8 @@ class Canvas(QWidget):
         # Viewport zoom / pan (Alt+Right-drag zoom, Alt+Middle-drag pan, Alt+DblClick reset)
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
+        self.flip_h: bool = False
+        self.flip_v: bool = False
         self._zooming = False
         self._panning = False
         self._zoom_y0 = 0.0
@@ -3705,10 +3859,11 @@ class Canvas(QWidget):
         """Paints clip B (wipe over A's rect, or in the right half) plus A/B badges."""
         if not self._compare_active() or self._dst.isEmpty():
             return
+        cmp_img = self.compare_image.mirrored(self.flip_h, self.flip_v) if (self.flip_h or self.flip_v) else self.compare_image
         if self.compare_mode in ("bonly", "overlay"):
             p.save()
             p.setOpacity(1.0 if self.compare_mode == "bonly" else min(max(self.compare_opacity, 0.0), 1.0))
-            p.drawImage(self._dst, self.compare_image)
+            p.drawImage(self._dst, cmp_img)
             p.restore()
             a_box = QPointF(self._dst.x() + 10, self._dst.bottom() - 34)
             b_box = QPointF(self._dst.right() - 10, self._dst.bottom() - 34)
@@ -3717,7 +3872,7 @@ class Canvas(QWidget):
             clip = QRectF(x, self._dst.y(), self._dst.right() - x, self._dst.height())
             p.save()
             p.setClipRect(clip)
-            p.drawImage(self._dst, self.compare_image)
+            p.drawImage(self._dst, cmp_img)
             p.restore()
             p.setPen(QPen(QColor("#ffffff"), 2))
             p.drawLine(QPointF(x, self._dst.top()), QPointF(x, self._dst.bottom()))
@@ -3728,7 +3883,7 @@ class Canvas(QWidget):
             b_box = QPointF(self._dst.right() - 10, self._dst.bottom() - 34)
         else:
             br = self._compare_side_rect()
-            p.drawImage(br, self.compare_image)
+            p.drawImage(br, cmp_img)
             a_box = QPointF(self._dst.x() + 10, self._dst.bottom() - 34)
             b_box = QPointF(br.right() - 10, br.bottom() - 34)
         f = self.font()
@@ -3773,6 +3928,26 @@ class Canvas(QWidget):
             y = c.y() - h / 2.0
         return QRectF(x, y, w, h)
 
+    def set_flip(self, flip_h: bool | None = None, flip_v: bool | None = None) -> None:
+        """Sets horizontal (left/right) and/or vertical (up/down) canvas flip."""
+        changed = False
+        if flip_h is not None and bool(flip_h) != self.flip_h:
+            self.flip_h = bool(flip_h)
+            changed = True
+        if flip_v is not None and bool(flip_v) != self.flip_v:
+            self.flip_v = bool(flip_v)
+            changed = True
+        if changed:
+            self._committed = None
+            self._overlay_img = None
+            self.update()
+
+    def _norm_to_screen(self, pt: Point, r: QRectF) -> QPointF:
+        """Maps normalized 0..1 video-space point to screen coordinates (respecting flip)."""
+        nx = (1.0 - pt.x) if self.flip_h else pt.x
+        ny = (1.0 - pt.y) if self.flip_v else pt.y
+        return QPointF(r.x() + nx * r.width(), r.y() + ny * r.height())
+
     def _to_norm(self, pos: QPointF) -> QPointF | None:
         """Converts screen pixel coordinates into normalized 0.0-1.0 video space."""
         r = self._dst
@@ -3780,6 +3955,10 @@ class Canvas(QWidget):
             return None
         nx = min(max((pos.x() - r.x()) / r.width(), 0.0), 1.0)
         ny = min(max((pos.y() - r.y()) / r.height(), 0.0), 1.0)
+        if self.flip_h:
+            nx = 1.0 - nx
+        if self.flip_v:
+            ny = 1.0 - ny
         return QPointF(nx, ny)
 
     def _fit_base_width(self) -> float:
@@ -3809,7 +3988,8 @@ class Canvas(QWidget):
         if self.image and not self.image.isNull() and not self._dst.isEmpty() and not self.is_board:
             p.fillRect(self._dst, self.fade_color)
             p.setOpacity(self.clip_opacity)
-            p.drawImage(self._dst, self.image)
+            img = self.image.mirrored(self.flip_h, self.flip_v) if (self.flip_h or self.flip_v) else self.image
+            p.drawImage(self._dst, img)
             p.setOpacity(1.0)
             self._draw_compare(p)
         elif self.is_board:
@@ -4082,7 +4262,7 @@ class Canvas(QWidget):
         k = self._page_scale(r)
 
         def to_screen(pt: Point) -> QPointF:
-            return QPointF(r.x() + pt.x * r.width(), r.y() + pt.y * r.height())
+            return self._norm_to_screen(pt, r)
 
         def width_for(pr: float) -> float:
             return k * max(min(0.8, s.base_width), s.base_width * pr)
@@ -4157,7 +4337,7 @@ class Canvas(QWidget):
             p.drawEllipse(QPointF(x, y), rad, rad)
 
         def to_screen(pt: Point) -> QPointF:
-            return QPointF(r.x() + pt.x * r.width(), r.y() + pt.y * r.height())
+            return self._norm_to_screen(pt, r)
 
         k = self._page_scale(r)  # widths live in page space, like _stroke_geometry
 
@@ -4370,6 +4550,8 @@ class Canvas(QWidget):
         self._gesture_moved = False
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
+        self.flip_h: bool = False
+        self.flip_v: bool = False
         self.unsetCursor()
         self._apply_brush_cursor()
         self.update()
@@ -4691,7 +4873,13 @@ def render_annotations_on_bgr(bgr: np.ndarray, strokes: list[Stroke], antialias:
         def _page_scale(self, rect: QRectF) -> float:
             return rect.width() / w if w > 0 else 1.0
 
+        flip_h = False
+        flip_v = False
+
         # Delegate to the real Canvas implementations
+        def _norm_to_screen(self, pt, r):
+            return Canvas._norm_to_screen(self, pt, r)
+
         def _stroke_geometry(self, p, s, r, col, seg_from=1):
             return Canvas._stroke_geometry(self, p, s, r, col, seg_from)
         
@@ -4742,7 +4930,7 @@ class ExportWorker(QThread):
     failed = Signal(str)
     finished_ok = Signal(str)
 
-    def __init__(self, video_path: str, project: Project, dest: str, export_audio: bool = True, antialias: bool = True, strokes_snapshot: dict | None = None, overlay_snapshot: list | None = None, clip_opacity: float = 1.0, fade_color: str = "#ffffff", notes_opacity: float = 1.0) -> None:
+    def __init__(self, video_path: str, project: Project, dest: str, export_audio: bool = True, antialias: bool = True, strokes_snapshot: dict | None = None, overlay_snapshot: list | None = None, clip_opacity: float = 1.0, fade_color: str = "#ffffff", notes_opacity: float = 1.0, start_frame: int = 0, end_frame: int | None = None, cuts: list[tuple[int, int]] | None = None) -> None:
         super().__init__()
         self.video_path = video_path
         self.project = project
@@ -4754,8 +4942,28 @@ class ExportWorker(QThread):
         self.clip_opacity = float(max(0.0, min(1.0, clip_opacity)))
         self.fade_color = str(fade_color or "#ffffff")
         self.notes_opacity = float(max(0.0, min(1.0, notes_opacity)))
+        self.start_frame = max(0, int(start_frame))
+        self.end_frame = int(end_frame) if end_frame is not None else None
+        self.cuts = [(int(a), int(b)) for a, b in cuts] if cuts else None
 
     def _encode(self, w: int, h: int, fps: float, with_audio: bool) -> tuple[int, str]:
+        cap = VideoReader()
+        try:
+            cap.open(self.video_path)
+        except Exception:
+            return 1, "Could not open source media."
+        last_avail = max(int(self.project.frame_count or cap.count or 1) - 1, 0)
+        if self.cuts:
+            segments = [(max(0, min(a, last_avail)), max(max(0, min(a, last_avail)), min(b, last_avail))) for a, b in self.cuts]
+        else:
+            start = min(self.start_frame, last_avail)
+            end = last_avail if self.end_frame is None else max(start, min(self.end_frame, last_avail))
+            segments = [(start, end)]
+        total = max(1, sum(b - a + 1 for a, b in segments))
+        # Non-linear multi-cut sequences cannot use a single linear audio stream
+        if len(segments) > 1:
+            with_audio = False
+
         vcodec = [
             "-c:v", "libx264", "-preset", "medium", "-crf", "16",
             "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "1",
@@ -4769,15 +4977,14 @@ class ExportWorker(QThread):
             "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
         ]
         if with_audio:
-            cmd += ["-i", self.video_path, *vcodec, "-map", "0:v:0", "-map", "1:a?",
+            s0, e0 = segments[0]
+            audio_seek: list[str] = []
+            if s0 > 0 or e0 < last_avail:
+                audio_seek = ["-ss", f"{s0 / max(fps, 0.001):.6f}", "-t", f"{total / max(fps, 0.001):.6f}"]
+            cmd += [*audio_seek, "-i", self.video_path, *vcodec, "-map", "0:v:0", "-map", "1:a?",
                     "-c:a", "aac", "-b:a", "192k", "-shortest", self.dest]
         else:
             cmd += [*vcodec, self.dest]
-        cap = VideoReader()
-        try:
-            cap.open(self.video_path)
-        except Exception:
-            return 1, "Could not open source media."
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -4785,33 +4992,31 @@ class ExportWorker(QThread):
             stderr=subprocess.PIPE,
             creationflags=flags,
         )
-        i = 0
-        total = int(self.project.frame_count or cap.count or 1)
+        written = 0
         self.progress.emit(1)
         try:
             assert proc.stdin is not None
-            while i < total:
-                frame = cap.frame(i)
-                if frame is None:
-                    break
-                if frame.shape[1] != w or frame.shape[0] != h:
-                    frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
-                # Apply clip opacity vs fade_color (matches Canvas.paintEvent fillRect+setOpacity)
-                if self.clip_opacity < 0.995:
-                    # blend frame towards fade_color
-                    fc = QColor(self.fade_color)
-                    fb, fg, fr = fc.blue(), fc.green(), fc.red()
-                    # fast per-frame blend
-                    frame = (frame.astype(np.float32) * self.clip_opacity + np.array([fb, fg, fr], dtype=np.float32) * (1.0 - self.clip_opacity)).astype(np.uint8)
-                strokes = self._strokes_snapshot.get(i, []) if self._strokes_snapshot is not None else self.project.strokes.get(i, [])
-                if strokes:
-                    frame = render_annotations_on_bgr(frame, strokes, antialias=self.antialias, notes_opacity=self.notes_opacity)
-                overlay = self._overlay_snapshot if self._overlay_snapshot is not None else self.project.overlay_strokes
-                if overlay:
-                    frame = render_annotations_on_bgr(frame, overlay, antialias=self.antialias, notes_opacity=self.notes_opacity)
-                proc.stdin.write(np.ascontiguousarray(frame).tobytes())
-                i += 1
-                self.progress.emit(min(99, 1 + int(i / max(total, 1) * 98)))
+            for seg_a, seg_b in segments:
+                for i in range(seg_a, seg_b + 1):
+                    frame = cap.frame(i)
+                    if frame is None:
+                        continue
+                    if frame.shape[1] != w or frame.shape[0] != h:
+                        frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
+                    # Apply clip opacity vs fade_color (matches Canvas.paintEvent fillRect+setOpacity)
+                    if self.clip_opacity < 0.995:
+                        fc = QColor(self.fade_color)
+                        fb, fg, fr = fc.blue(), fc.green(), fc.red()
+                        frame = (frame.astype(np.float32) * self.clip_opacity + np.array([fb, fg, fr], dtype=np.float32) * (1.0 - self.clip_opacity)).astype(np.uint8)
+                    strokes = self._strokes_snapshot.get(i, []) if self._strokes_snapshot is not None else self.project.strokes.get(i, [])
+                    if strokes:
+                        frame = render_annotations_on_bgr(frame, strokes, antialias=self.antialias, notes_opacity=self.notes_opacity)
+                    overlay = self._overlay_snapshot if self._overlay_snapshot is not None else self.project.overlay_strokes
+                    if overlay:
+                        frame = render_annotations_on_bgr(frame, overlay, antialias=self.antialias, notes_opacity=self.notes_opacity)
+                    proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+                    written += 1
+                    self.progress.emit(min(99, 1 + int(written / max(total, 1) * 98)))
             proc.stdin.close()
             err = proc.stderr.read() if proc.stderr else b""
             proc.wait()
@@ -4894,6 +5099,8 @@ class _PipPaintShim:
     def __init__(self, r: QRectF, native_w: float, native_h: float):
         self._zoom = 1.0
         self._pan = QPointF(0.0, 0.0)
+        self.flip_h: bool = False
+        self.flip_v: bool = False
         self.project = type("obj", (object,), {"width": int(native_w), "height": int(native_h)})()
         self._r = QRectF(r)
         self._native_w = float(max(native_w, 1))
@@ -5974,6 +6181,150 @@ class PipWindow(QWidget):
         return None
 
 
+class CutPill(QFrame):
+    """Draggable pill representing one (start, end) cut segment in CutStripWidget."""
+    def __init__(self, strip: "CutStripWidget", index: int, start: int, end: int, active: bool = False) -> None:
+        super().__init__(strip)
+        self.strip = strip
+        self.index = index
+        self.start = start
+        self.end = end
+        self.active = active
+        self._drag_origin: QPoint | None = None
+        self._dragging = False
+        self.setObjectName("cutPill")
+        self.setProperty("active", bool(active))
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(7, 2, 4, 2)
+        lay.setSpacing(5)
+        grip = QLabel("⋮⋮")
+        grip.setObjectName("cutGrip")
+        lay.addWidget(grip)
+        txt = QLabel(f"{start + FIRST_FRAME}–{end + FIRST_FRAME} ({end - start + 1}f)")
+        lay.addWidget(txt)
+        rm = QPushButton()
+        rm.setObjectName("cutRemove")
+        rm.setIcon(make_tool_icon("x"))
+        rm.setIconSize(QSize(10, 10))
+        rm.setFixedSize(18, 18)
+        rm.setCursor(Qt.CursorShape.PointingHandCursor)
+        rm.setToolTip("Remove this cut")
+        rm.clicked.connect(lambda _c=False, i=index: self.strip._on_remove(i))
+        lay.addWidget(rm)
+
+    def mousePressEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._drag_origin = ev.globalPosition().toPoint()
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev) -> None:
+        if self._drag_origin is not None and ev.buttons() & Qt.MouseButton.LeftButton:
+            pos = ev.globalPosition().toPoint()
+            if not self._dragging and (pos - self._drag_origin).manhattanLength() >= 4:
+                self._dragging = True
+                self.strip._begin_drag(self.index)
+            if self._dragging:
+                self.strip._update_drag(self.strip.mapFromGlobal(pos))
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            was_dragging = self._dragging
+            self._drag_origin = None
+            self._dragging = False
+            if was_dragging:
+                self.strip._end_drag()
+            else:
+                self.strip._on_select(self.index)
+            ev.accept()
+            return
+        super().mouseReleaseEvent(ev)
+
+
+class CutStripWidget(QWidget):
+    """Horizontal strip of CutPill segments supporting live drag-and-drop reordering."""
+    reordered = Signal(int, int)
+    removed = Signal(int)
+    selected = Signal(int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(4, 2, 4, 2)
+        self._lay.setSpacing(4)
+        self._lay.addStretch(1)
+        self._pills: list[CutPill] = []
+        self._drag_idx: int | None = None
+
+    def set_cuts(self, cuts: list[tuple[int, int]], active_idx: int | None = None) -> None:
+        while self._lay.count():
+            item = self._lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._pills.clear()
+        if not cuts:
+            hint = QLabel("Full clip active — enter From / To and click + Add Cut (or Use as Timeline)")
+            hint.setObjectName("cutHint")
+            self._lay.addWidget(hint)
+            self._lay.addStretch(1)
+            return
+        for i, (a, b) in enumerate(cuts):
+            pill = CutPill(self, i, a, b, active=(i == self._drag_idx or (self._drag_idx is None and i == active_idx)))
+            self._pills.append(pill)
+            self._lay.addWidget(pill)
+            if i < len(cuts) - 1:
+                arr = QLabel("→")
+                arr.setObjectName("cutArrow")
+                self._lay.addWidget(arr)
+        self._lay.addStretch(1)
+
+    def _begin_drag(self, idx: int) -> None:
+        self._drag_idx = idx
+        for i, p in enumerate(self._pills):
+            p.setProperty("active", i == idx)
+            p.style().unpolish(p)
+            p.style().polish(p)
+
+    def _update_drag(self, local_pos: QPoint) -> None:
+        if self._drag_idx is None or not self._pills:
+            return
+        x = local_pos.x()
+        cur = self._drag_idx
+        target = cur
+        for i, p in enumerate(self._pills):
+            mid = p.geometry().center().x()
+            if i < cur and x < mid:
+                target = i
+                break
+            if i > cur and x > mid:
+                target = i
+        if target != cur:
+            self._drag_idx = target
+            self.reordered.emit(cur, target)
+
+    def _end_drag(self) -> None:
+        self._drag_idx = None
+        for p in self._pills:
+            p.setProperty("active", False)
+            p.style().unpolish(p)
+            p.style().polish(p)
+
+    def _on_remove(self, idx: int) -> None:
+        self.removed.emit(idx)
+
+    def _on_select(self, idx: int) -> None:
+        self.selected.emit(idx)
+
+
 class MainWindow(QMainWindow):
     """
     Main application window containing:
@@ -5988,6 +6339,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.project = Project()
         self.reader = VideoReader()
+        self._tl_index: int = 0
         self._settings = default_settings()
         self._load_app_settings()
         self.time_mode = "frames"           # 'frames' or 'time'
@@ -6231,13 +6583,13 @@ class MainWindow(QMainWindow):
                 f"QWidget {{ background: {c['panel']}; color: {c['text']}; }}"
                 f"#toolGroup, #toolGroup QWidget {{ background: transparent; }}"
                 f"QPushButton {{ background: {c['card']}; border: 1px solid {c['border']};"
-                f" padding: 6px 12px; border-radius: 4px; }}"
-                f"QPushButton:checked {{ background: {c['accent']}; border-color: {c['accent']}; }}"
+                f" padding: 6px 12px; border-radius: 7px; }}"
+                f"QPushButton:checked {{ background: {c['accent']}; border-color: #5b82ff; color: white; }}"
                 f"QPushButton:hover {{ background: {c['card_hover']}; }}"
-                "QPushButton:checked:hover { background: #3d5afe; border-color: #3d5afe; }"
+                "QPushButton:checked:hover { background: #4c74ff; border-color: #6b8fff; }"
                 f"QComboBox, QSpinBox {{ background: {c['card']}; border: 1px solid {c['border']};"
-                f" padding: 4px 8px; color: {c['text']}; }}"
-                f"QSlider::groove:horizontal {{ height: 6px; background: {c['border']}; border-radius: 3px; }}"
+                f" border-radius: 6px; padding: 4px 8px; color: {c['text']}; }}"
+                f"QSlider::groove:horizontal {{ height: 5px; background: {c['border']}; border-radius: 3px; }}"
                 f"QSlider::handle:horizontal {{ width: 14px; background: {c['text']}; margin: -5px 0; border-radius: 7px; }}"
             )
 
@@ -6374,7 +6726,15 @@ class MainWindow(QMainWindow):
         clay.addWidget(self.btn_onion)
         clay.addWidget(self.spin_onion_next)
         bar.addWidget(cluster)
-        bar.addWidget(self._tool_group(self.btn_view))
+        self.btn_flip_h = self._icon_button(
+            "flip_h", "Flip canvas horizontally (Left ↔ Right)", checkable=True, highlight=True,
+        )
+        self.btn_flip_h.toggled.connect(self._toggle_flip_h)
+        self.btn_flip_v = self._icon_button(
+            "flip_v", "Flip canvas vertically (Up ↕ Down)", checkable=True, highlight=True,
+        )
+        self.btn_flip_v.toggled.connect(self._toggle_flip_v)
+        bar.addWidget(self._tool_group(self.btn_view, self.btn_flip_h, self.btn_flip_v))
         # --- [BUTTON] PiP — always on top, no controllers ---
         self.btn_pip = QPushButton()
         self.btn_pip.setFixedSize(34, 32)
@@ -6485,6 +6845,16 @@ class MainWindow(QMainWindow):
         play.addWidget(self.btn_loop)
         play.addWidget(self.btn_audio)
 
+        # --- [BUTTON] Non-destructive Timeline Trim Toggle ---
+        self.btn_trim = self._icon_button(
+            "trim",
+            "Cut / Trim timeline — connect non-linear frame cuts",
+            checkable=True,
+            highlight=True,
+        )
+        self.btn_trim.clicked.connect(self._toggle_trim_bar)
+        play.addWidget(self.btn_trim)
+
         # --- [SLIDER] Timeline Scrubber (TimelineSlider) ---
         self.slider = TimelineSlider(Qt.Orientation.Horizontal)
         self.slider.setEnabled(False)
@@ -6505,6 +6875,7 @@ class MainWindow(QMainWindow):
         play.addWidget(self.lbl_meta)
 
         layout.addWidget(self._build_compare_bar())
+        layout.addWidget(self._build_trim_bar())
         layout.addWidget(play_wrap)
 
     def about_text(self) -> str:
@@ -6595,17 +6966,21 @@ class MainWindow(QMainWindow):
         self._ovl_clear_action = ovl_clear
         edit.addSeparator()
         edit.addAction(self._act("add_note", self.add_text_note))
+        edit.addAction(self._act("trim_timeline", self._toggle_trim_bar))
         edit.addSeparator()
-
-        help_m = m.addMenu("Help")
-        help_m.addAction("About InkIt…", self.show_about)
 
         view = m.addMenu("View")
         view.addAction(self._act("toggle_notes", self._hotkey_hide))
-        aot = view.addAction("Always on Top")
-        aot.setCheckable(True)
-        aot.setChecked(bool(self._settings.get("always_on_top", False)))
-        aot.toggled.connect(self._toggle_always_on_top)
+        self.act_aot = self._act("always_on_top", lambda: self._toggle_always_on_top(self.act_aot.isChecked()))
+        self.act_aot.setCheckable(True)
+        self.act_aot.setChecked(bool(self._settings.get("always_on_top", False)))
+        view.addAction(self.act_aot)
+        self.act_flip_h = self._act("flip_h", lambda: self._toggle_flip_h(self.act_flip_h.isChecked()))
+        self.act_flip_h.setCheckable(True)
+        view.addAction(self.act_flip_h)
+        self.act_flip_v = self._act("flip_v", lambda: self._toggle_flip_v(self.act_flip_v.isChecked()))
+        self.act_flip_v.setCheckable(True)
+        view.addAction(self.act_flip_v)
         self.act_queue = view.addAction("Shot List")
         self.act_queue.setCheckable(True)
         self.act_queue.setChecked(self.queue_visible)
@@ -6624,8 +6999,57 @@ class MainWindow(QMainWindow):
         view.addAction(self._act("compare_load", self.load_compare_clip))
         view.addAction(self._act("compare_mode", self._cycle_compare_mode))
 
+        help_m = m.addMenu("Help")
+        help_m.addAction("About InkIt…", self.show_about)
+
+        # Antigravity-style sidebar toggles directly on the menu bar:
+        # Shots toggle to the left of File, Review Notes toggle on the right.
+        def _make_corner_toggle(kind: str, tip: str, checked: bool, slot, pad_left: int, pad_right: int) -> tuple[QWidget, QPushButton]:
+            wrap_w = QWidget()
+            wl = QHBoxLayout(wrap_w)
+            wl.setContentsMargins(pad_left, 2, pad_right, 2)
+            wl.setSpacing(0)
+            btn = QPushButton()
+            btn.setCheckable(True)
+            btn.setChecked(checked)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFixedSize(QSize(26, 24))
+            btn.setIconSize(QSize(16, 16))
+            btn.setToolTip(tip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setIcon(make_tool_icon(kind, on=checked))
+            btn.clicked.connect(slot)
+            wl.addWidget(btn)
+            return wrap_w, btn
+
+        left_corner, self.btn_toggle_shots = _make_corner_toggle(
+            "sidebar_left", "Toggle Shots Sidebar", self.queue_visible,
+            lambda c: self._set_queue_visible(bool(c)), 6, 2,
+        )
+        right_corner, self.btn_toggle_notes = _make_corner_toggle(
+            "sidebar_right", "Toggle Review Notes Sidebar", bool(self._settings.get("notes_panel", False)),
+            lambda c: self._toggle_notes_dock(bool(c)), 2, 6,
+        )
+
+        def restyle_corners() -> None:
+            c = self._colors()
+            css = (
+                "QWidget { background: transparent; }"
+                "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 6px; padding: 0; }"
+                f"QPushButton:hover {{ background: {c['card_hover']}; }}"
+                f"QPushButton:checked {{ background: {c['card']}; border-color: {c['border']}; }}"
+            )
+            left_corner.setStyleSheet(css)
+            right_corner.setStyleSheet(css)
+            self.btn_toggle_shots.setIcon(make_tool_icon("sidebar_left", on=self.btn_toggle_shots.isChecked()))
+            self.btn_toggle_notes.setIcon(make_tool_icon("sidebar_right", on=self.btn_toggle_notes.isChecked()))
+
+        restyle_corners()
+        self._dyn_styles.append(restyle_corners)
+        m.setCornerWidget(left_corner, Qt.Corner.TopLeftCorner)
+        m.setCornerWidget(right_corner, Qt.Corner.TopRightCorner)
+
         self._act("pen", self._toggle_tool)  # B toggles pen <-> eraser
-        self._act("eraser", lambda: self._set_tool("eraser"))
         self._act("overlay", self._shortcut_toggle_overlay)
         self._act("play_pause", self._toggle_play)
         self._act("prev_frame", lambda: self._step(-1))
@@ -6675,6 +7099,26 @@ class MainWindow(QMainWindow):
         self._schedule_save()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(on))
         self.show()
+
+    def _toggle_flip_h(self, on: bool | None = None) -> None:
+        """Toggles horizontal (left/right) canvas flip."""
+        val = (not self.canvas.flip_h) if on is None else bool(on)
+        self.canvas.set_flip(flip_h=val)
+        for wdg in (getattr(self, "btn_flip_h", None), getattr(self, "act_flip_h", None)):
+            if wdg is not None and wdg.isChecked() != val:
+                wdg.blockSignals(True)
+                wdg.setChecked(val)
+                wdg.blockSignals(False)
+
+    def _toggle_flip_v(self, on: bool | None = None) -> None:
+        """Toggles vertical (up/down) canvas flip."""
+        val = (not self.canvas.flip_v) if on is None else bool(on)
+        self.canvas.set_flip(flip_v=val)
+        for wdg in (getattr(self, "btn_flip_v", None), getattr(self, "act_flip_v", None)):
+            if wdg is not None and wdg.isChecked() != val:
+                wdg.blockSignals(True)
+                wdg.setChecked(val)
+                wdg.blockSignals(False)
 
     def resizeEvent(self, ev):
         # Live-resize: keep repainting fast (canvas reuses its last stroke
@@ -6867,6 +7311,9 @@ class MainWindow(QMainWindow):
 
     def goto_prev_drawing(self) -> None:
         frames = self.project.annotated_frames()
+        if self.project.is_trimmed():
+            a, b = self.project.active_range()
+            frames = [f for f in frames if a <= f <= b]
         if not frames:
             return
         cur = self.canvas.current_frame
@@ -6875,6 +7322,9 @@ class MainWindow(QMainWindow):
 
     def goto_next_drawing(self) -> None:
         frames = self.project.annotated_frames()
+        if self.project.is_trimmed():
+            a, b = self.project.active_range()
+            frames = [f for f in frames if a <= f <= b]
         if not frames:
             return
         cur = self.canvas.current_frame
@@ -7016,8 +7466,7 @@ class MainWindow(QMainWindow):
         if old_path and not (bool(getattr(self.canvas, "is_board", False)) and not old_path):
             if any(s.points for lst in self.project.strokes.values() for s in lst):
                 self._session_notes[self._notes_key(old_path)] = dict(self.project.strokes)
-        if keep_strokes is None:
-            self.project = Project()
+        self.project = Project()
         self._redo_stack = {}
         self._redo_overlay = []
         self.project.path = path
@@ -7064,6 +7513,7 @@ class MainWindow(QMainWindow):
         if saved_fps:
             self._apply_fps(float(saved_fps), remember=False)
         self._show_frame(0)
+        self._sync_trim_bar_bounds()
         self._refresh_marks()
         self._update_meta_label()
         self.setWindowTitle(f"{title_base()} — {Path(path).name}")
@@ -7308,19 +7758,19 @@ class MainWindow(QMainWindow):
         v.setSpacing(6)
         self._q_vlayout = v
 
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(2, 0, 2, 0)
+        title_row.setSpacing(6)
+        self._lbl_q_title = QLabel("Shots")
+        title_row.addWidget(self._lbl_q_title)
+        self.lbl_queue_count = QLabel("")
+        title_row.addWidget(self.lbl_queue_count)
+        title_row.addStretch(1)
+        v.addLayout(title_row)
+
         head = QHBoxLayout()
         head.setSpacing(4)
         head.setContentsMargins(0, 0, 0, 0)
-        self.btn_q_title = QPushButton("Shots")
-        self.btn_q_title.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_q_title.setToolTip("Minimize shot list")
-        self.btn_q_title.clicked.connect(
-            lambda: self._set_queue_minimized(not self.queue_minimized)
-        )
-        head.addWidget(self.btn_q_title)
-        self.lbl_queue_count = QLabel("")
-        head.addWidget(self.lbl_queue_count)
-        head.addStretch(1)
 
         self.btn_q_add = self._queue_button("plus", "Add shots…")
         self.btn_q_add.clicked.connect(self._queue_add_dialog)
@@ -7342,6 +7792,7 @@ class MainWindow(QMainWindow):
         self.btn_q_thumbs.setChecked(bool(self._settings.get("queue_thumbs", True)))
         self.btn_q_thumbs.toggled.connect(self._toggle_queue_thumbs)
         head.addWidget(self.btn_q_thumbs)
+        head.addStretch(1)
 
         self._q_head = QWidget()
         self._q_head.setLayout(head)
@@ -7360,18 +7811,16 @@ class MainWindow(QMainWindow):
         def restyle_panel() -> None:
             c = self._colors()
             panel.setStyleSheet(f"QWidget {{ background: {c['panel']}; }}")
-            self.btn_q_title.setStyleSheet(
-                f"QPushButton {{ background: {c['card']}; border: 1px solid {c['border']};"
-                f" border-radius: 4px; padding: 2px 10px; color: {c['subtext']}; font-weight: 600; }}"
-                f"QPushButton:hover {{ background: {c['card_hover']}; color: {c['text']}; }}"
+            self._lbl_q_title.setStyleSheet(
+                f"color: {c['subtext']}; font-weight: 600; font-size: 12px; background: transparent;"
             )
             self.lbl_queue_count.setStyleSheet(
-                f"color:{c['muted']}; background:transparent;"
+                f"color:{c['muted']}; background:transparent; font-size: 11px;"
             )
             self.queue_list.setStyleSheet(
                 f"QListWidget {{ background: {c['list_bg']}; border: 1px solid {c['border']};"
-                f" border-radius: 4px; color: {c['text']}; outline: none; font-size: 12px; }}"
-                f"QListWidget::item {{ padding: 6px 8px; border-bottom: 1px solid {c['wrap']}; }}"
+                f" border-radius: 8px; color: {c['text']}; outline: none; font-size: 12px; padding: 4px; }}"
+                f"QListWidget::item {{ padding: 6px 8px; border-radius: 6px; margin-bottom: 2px; }}"
                 f"QListWidget::item:selected {{ background: {c['accent']}; color: white; }}"
                 f"QListWidget::item:hover:!selected {{ background: {c['card_hover']}; }}"
             )
@@ -7429,7 +7878,7 @@ class MainWindow(QMainWindow):
         self._queue_open(0)
 
     def _append_to_queue(self, paths: list[str]) -> None:
-        """Adds files to the shot list (deduped) without opening/switching clips."""
+        """Adds files to the shot list (deduped); selects & opens the first if none is active."""
         fresh = [p for p in paths if Path(p).suffix.lower() in (".mp4", ".mov", ".inkit", ".json") or _is_image_path(p) or is_sequence_path(p)]
         if not fresh:
             return
@@ -7437,7 +7886,9 @@ class MainWindow(QMainWindow):
         new = [p for p in fresh if str(Path(p).resolve()).lower() not in known]
         self.queue_paths.extend(new)
         self._queue_refresh()
-        if new:
+        if self.queue_index < 0 and new:
+            self._queue_open(self.queue_paths.index(new[0]))
+        elif new:
             self.statusBar().showMessage(f"Added {len(new)} shot(s) to the list")
         else:
             self.statusBar().showMessage("Already in the list")
@@ -7702,11 +8153,6 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction("Open list…", self._queue_open_list)
         m.addAction("Save list…", self._queue_save_list)
-        m.addSeparator()
-        if self.queue_side == "left":
-            m.addAction("Move Right", lambda: self._set_queue_side("right"))
-        else:
-            m.addAction("Move Left", lambda: self._set_queue_side("left"))
         return m
 
     def _show_queue_menu(self, pos) -> None:
@@ -7766,20 +8212,20 @@ class MainWindow(QMainWindow):
         """Expanded panel, vertical 'Shots' tab when minimized, or fully removed."""
         if not self.queue_visible:
             self.queue_panel.setVisible(False)
-            self.splitter.setHandleWidth(0)
+        if not self.queue_visible:
+            self.queue_panel.setVisible(False)
+            notes_vis = hasattr(self, "notes_panel") and self.notes_panel.isVisible()
+            self.splitter.setHandleWidth(5 if notes_vis else 0)
             return
         expanded = not self.queue_minimized
         self.queue_panel.setVisible(True)
-        self.splitter.setHandleWidth(5 if expanded else 0)
+        notes_vis = hasattr(self, "notes_panel") and self.notes_panel.isVisible()
+        self.splitter.setHandleWidth(5 if (expanded or notes_vis) else 0)
         if expanded:
             # Splitter owns the width now — only clamp it
             self.queue_panel.setMinimumWidth(140)
             self.queue_panel.setMaximumWidth(16777215)
             self._q_vlayout.setContentsMargins(6, 8, 6, 8)
-            self.btn_q_title.setText("Shots")
-            self.btn_q_title.setIcon(QIcon())
-            self.btn_q_title.setFixedSize(QSize(64, 26))
-            self.btn_q_title.setToolTip("Minimize shot list")
             # Coming back from the collapsed 32px tab: hand back the saved width
             # so the panel re-opens to its previous size instead of a sliver.
             if self._prev_minimized:
@@ -7788,14 +8234,6 @@ class MainWindow(QMainWindow):
         else:
             self.queue_panel.setFixedWidth(32)
             self._q_vlayout.setContentsMargins(3, 6, 3, 6)
-            self.btn_q_title.setText("")
-            self.btn_q_title.setIcon(
-                make_vertical_text_icon("Shots", "#cccccc", self.btn_q_title.font())
-            )
-            self.btn_q_title.setIconSize(QSize(18, 56))
-            # Same box as expanded, just flipped 90 degrees
-            self.btn_q_title.setFixedSize(QSize(26, 64))
-            self.btn_q_title.setToolTip("Expand shot list")
             # Explicitly re-distribute the splitter so the canvas reclaims all
             # the width freed by collapsing the panel (a plain setFixedWidth
             # leaves the splitter handle where it was and the clip stays small).
@@ -7830,6 +8268,7 @@ class MainWindow(QMainWindow):
     def _apply_queue_side(self) -> None:
         """Reorders the splitter so the shot list sits left or right of the
         canvas, matching self.queue_side, and keeps the canvas stretchy."""
+        notes = getattr(self, "notes_panel", None)
         if self.queue_side == "right":
             self.splitter.insertWidget(0, self.canvas)
             self.splitter.insertWidget(1, self.queue_panel)
@@ -7840,16 +8279,28 @@ class MainWindow(QMainWindow):
             self.splitter.insertWidget(1, self.canvas)
             self.splitter.setStretchFactor(0, 0)
             self.splitter.setStretchFactor(1, 1)
+        if notes is not None:
+            self.splitter.insertWidget(2, notes)
+            self.splitter.setStretchFactor(2, 0)
         self._apply_queue_layout()
 
     def _splitter_sizes(self, queue_w: int, minimum: int = 140) -> list:
         """Splitter pixel sizes in widget order for a given shot-list width."""
-        total = self.splitter.width()
-        queue_w = int(min(max(minimum, queue_w), max(minimum, total - 40)))
-        rest = max(40, total - queue_w)
+        total = max(self.splitter.width(), 300)
+        notes = getattr(self, "notes_panel", None)
+        notes_w = 0
+        if notes is not None and notes.isVisible():
+            notes_w = int(notes.width() or self._settings.get("notes_width", 230) or 230)
+            notes_w = min(max(180, notes_w), max(180, total - 160))
+        q_actual = int(min(max(minimum, queue_w), max(minimum, total - notes_w - 80))) if self.queue_visible else 0
+        rest = max(80, total - q_actual - notes_w)
         if self.queue_side == "right":
-            return [rest, queue_w]
-        return [queue_w, rest]
+            sizes = [rest, q_actual]
+        else:
+            sizes = [q_actual, rest]
+        if notes is not None:
+            sizes.append(notes_w)
+        return sizes
 
     def _set_splitter_width(self, width: int) -> None:
         """Sets the shot-list panel to a real pixel width, giving the canvas
@@ -7867,14 +8318,8 @@ class MainWindow(QMainWindow):
         self._schedule_save()
 
     def _queue_panel_context_menu(self, ev) -> None:
-        """Right-click on the shot-list background: move the panel to the
-        other side (only the relevant direction is offered)."""
-        menu = QMenu(self)
-        if self.queue_side == "left":
-            menu.addAction("Move Right", lambda: self._set_queue_side("right"))
-        else:
-            menu.addAction("Move Left", lambda: self._set_queue_side("left"))
-        menu.exec(ev.globalPos())
+        """Context menu on the shot-list background."""
+        self._build_queue_menu().exec(ev.globalPos())
 
     def _set_queue_visible(self, on: bool) -> None:
         self.queue_visible = bool(on)
@@ -7884,6 +8329,12 @@ class MainWindow(QMainWindow):
             act.blockSignals(True)
             act.setChecked(self.queue_visible)
             act.blockSignals(False)
+        btn = getattr(self, "btn_toggle_shots", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(self.queue_visible)
+            btn.setIcon(make_tool_icon("sidebar_left", on=self.queue_visible))
+            btn.blockSignals(False)
         self._settings["queue_visible"] = self.queue_visible
         self._schedule_save()
 
@@ -7948,12 +8399,15 @@ class MainWindow(QMainWindow):
         qss = (
             f"QMainWindow {{ background: {c['bg']}; }}"
             f"QWidget {{ color: {c['text']}; }}"
-            f"QMenuBar {{ background: {c['wrap']}; color: {c['text'] }; }}"
+            f"QSplitter::handle {{ background: {c['border']}; }}"
+            f"QMenuBar {{ background: {c['panel']}; color: {c['text']}; border-bottom: 1px solid {c['border']}; padding: 2px 6px; }}"
+            f"QMenuBar::item {{ padding: 4px 10px; border-radius: 6px; }}"
             f"QMenuBar::item:selected {{ background: {c['card_hover']}; }}"
-            f"QMenu {{ background: {c['wrap']}; color: {c['text']}; border: 1px solid {c['border']}; }}"
+            f"QMenu {{ background: {c['wrap']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 8px; padding: 4px; }}"
+            f"QMenu::item {{ padding: 5px 18px; border-radius: 5px; }}"
             f"QMenu::item:selected {{ background: {c['accent']}; color: white; }}"
-            f"QStatusBar {{ background: {c['wrap']}; color: {c['subtext']}; }}"
-            f"QToolTip {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['border']}; }}"
+            f"QStatusBar {{ background: {c['panel']}; color: {c['subtext']}; border-top: 1px solid {c['border']}; }}"
+            f"QToolTip {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 4px 8px; }}"
         )
         self.setStyleSheet(qss)
         for fn in list(self._dyn_styles):
@@ -7977,6 +8431,12 @@ class MainWindow(QMainWindow):
             int(proj.width or 1920), int(proj.height or 1080), keep_strokes=proj.strokes,
         )
         self.project.text_notes = list(getattr(proj, "text_notes", []))
+        self.project.trim_cuts = list(getattr(proj, "trim_cuts", []))
+        self.project.draft_cuts = list(getattr(proj, "draft_cuts", self.project.trim_cuts))
+        self._tl_index = 0
+        self._sync_trim_bar_bounds(sync_draft=False)
+        if self.project.is_trimmed():
+            self._show_timeline_index(0)
         self._refresh_marks()
         self._update_time_label()
         self.project.scene_path = scene_path
@@ -8103,17 +8563,47 @@ class MainWindow(QMainWindow):
             self._set_queue(paths)
         ev.acceptProposedAction()
 
+    def _show_timeline_index(self, tl_idx: int) -> None:
+        """Displays the frame at 0-based virtual timeline index `tl_idx`."""
+        tot = self.project.timeline_length()
+        if tot <= 0:
+            self._show_source_frame(0, tl_idx=0)
+            return
+        tl = int(min(max(tl_idx, 0), tot - 1))
+        self._tl_index = tl
+        src = self.project.timeline_to_source(tl)
+        self._show_source_frame(src, tl_idx=tl)
+
     def _show_frame(self, index: int) -> None:
+        if self.project.is_trimmed():
+            tl = self.project.source_to_timeline(index)
+            if tl is None:
+                a, b = self.project.active_range()
+                clamped = int(min(max(index, a), b))
+                tl = self.project.source_to_timeline(clamped)
+                if tl is None:
+                    tl = 0
+                index = self.project.timeline_to_source(tl)
+            self._tl_index = tl
+            self._show_source_frame(index, tl_idx=tl)
+            return
+        last = max(self.project.frame_count - 1, 0)
+        clamped = int(min(max(index, 0), last))
+        self._tl_index = clamped
+        self._show_source_frame(clamped, tl_idx=clamped)
+
+    def _show_source_frame(self, index: int, tl_idx: int | None = None) -> None:
+        if tl_idx is None:
+            tl_idx = self._tl_index
         if getattr(self.canvas, "is_board", False):
-            index = int(min(max(index, 0), max(self.project.frame_count - 1, 0)))
             self.canvas.current_frame = index
             # Boards are pure drawing pages — never keep a media frame behind them
             if self.canvas.image is not None:
                 self.canvas.set_frame_image(None)
             self.canvas.update()
-            if self.slider.value() != index:
+            if self.slider.value() != tl_idx:
                 self.slider.blockSignals(True)
-                self.slider.setValue(index)
+                self.slider.setValue(tl_idx)
                 self.slider.blockSignals(False)
             self._update_time_label()
             self._maybe_send_to_maya(index)
@@ -8132,16 +8622,15 @@ class MainWindow(QMainWindow):
             return
         if self.reader.cap is None:
             return
-        index = int(min(max(index, 0), max(self.project.frame_count - 1, 0)))
         bgr = self.reader.frame(index)
         self.canvas.current_frame = index
         if bgr is not None:
             self.canvas.set_frame_image(bgr_to_qimage(bgr))
         else:
             self.canvas.update()
-        if self.slider.value() != index:
+        if self.slider.value() != tl_idx:
             self.slider.blockSignals(True)
-            self.slider.setValue(index)
+            self.slider.setValue(tl_idx)
             self.slider.blockSignals(False)
         self._update_compare_frame(index)
         self._update_time_label()
@@ -8154,6 +8643,287 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
     # A/B compare (frame-locked second clip, wipe or side by side)
     # -----------------------------------------------------------------------
+
+    # -----------------------------------------------------------------------
+    # Non-destructive Non-Linear Multi-Cut Timeline Trim
+    # -----------------------------------------------------------------------
+
+    def _build_trim_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("trimBar")
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(10, 4, 10, 4)
+        outer.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        lbl = QLabel("Cut / Trim:")
+        lbl.setStyleSheet("color:#ffcc00; font-weight:bold;")
+        top.addWidget(lbl)
+
+        top.addWidget(QLabel("From"))
+        self.spin_trim_in = QSpinBox()
+        self.spin_trim_in.setRange(1, 1)
+        self.spin_trim_in.setFixedWidth(74)
+        self.spin_trim_in.setToolTip("First frame of cut (1-based)")
+        top.addWidget(self.spin_trim_in)
+
+        btn_in = QPushButton("[")
+        btn_in.setFixedWidth(28)
+        btn_in.setToolTip("Set From to current frame")
+        btn_in.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_in.clicked.connect(lambda: self.spin_trim_in.setValue(self.project.display_frame(self.canvas.current_frame)))
+        top.addWidget(btn_in)
+
+        top.addWidget(QLabel("To"))
+        self.spin_trim_out = QSpinBox()
+        self.spin_trim_out.setRange(1, 1)
+        self.spin_trim_out.setFixedWidth(74)
+        self.spin_trim_out.setToolTip("Last frame of cut (1-based)")
+        top.addWidget(self.spin_trim_out)
+
+        btn_out = QPushButton("]")
+        btn_out.setFixedWidth(28)
+        btn_out.setToolTip("Set To to current frame")
+        btn_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_out.clicked.connect(lambda: self.spin_trim_out.setValue(self.project.display_frame(self.canvas.current_frame)))
+        top.addWidget(btn_out)
+
+        self.btn_trim_add = QPushButton("+ Add Cut")
+        self.btn_trim_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_trim_add.setToolTip("Append this cut to the connected non-linear timeline")
+        self.btn_trim_add.clicked.connect(lambda _c=False: self._add_trim_cut())
+        top.addWidget(self.btn_trim_add)
+
+        self.btn_trim_apply = QPushButton("Use as Timeline")
+        self.btn_trim_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_trim_apply.setToolTip("Apply the staged cuts (or From–To range) as the active timeline")
+        self.btn_trim_apply.clicked.connect(lambda _c=False: self._apply_trim_range())
+        top.addWidget(self.btn_trim_apply)
+
+        self.btn_trim_cancel = QPushButton("✕ Cancel Trim")
+        self.btn_trim_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_trim_cancel.setToolTip("Restore full timeline and hide trim bar")
+        self.btn_trim_cancel.clicked.connect(self._cancel_trim)
+        top.addWidget(self.btn_trim_cancel)
+
+        self.lbl_trim_info = QLabel("")
+        top.addWidget(self.lbl_trim_info)
+        top.addStretch(1)
+        outer.addLayout(top)
+
+        self.cut_strip = CutStripWidget(bar)
+        self.cut_strip.setObjectName("cutStrip")
+        self.cut_strip.reordered.connect(self._reorder_trim_cut)
+        self.cut_strip.removed.connect(self._remove_trim_cut)
+        self.cut_strip.selected.connect(self._select_trim_cut)
+        outer.addWidget(self.cut_strip)
+
+        def restyle() -> None:
+            c = self._colors()
+            bar.setStyleSheet(
+                f"#trimBar {{ background: {c['panel']}; }}"
+                f"#trimBar QLabel {{ color: {c['text']}; }}"
+                f"#trimBar QSpinBox {{ background: {c['card']}; border: 1px solid {c['border']};"
+                f" color: {c['text']}; padding: 3px 6px; border-radius: 4px; }}"
+                f"#trimBar QPushButton {{ background: {c['card']}; border: 1px solid {c['border']};"
+                f" color: {c['text']}; padding: 4px 10px; border-radius: 4px; }}"
+                f"#trimBar QPushButton:hover {{ background: {c['card_hover']}; }}"
+                f"#cutStrip {{ background: {c['list_bg']}; border: 1px solid {c['border']}; border-radius: 4px; }}"
+                f"#cutPill {{ background: {c['card']}; border: 1px solid {c['border']}; border-radius: 4px; }}"
+                f"#cutPill[active=\"true\"] {{ background: {c['accent']}; border-color: {c['accent']}; }}"
+                f"#cutPill[active=\"true\"] QLabel {{ color: white; }}"
+                f"#cutGrip, #cutArrow, #cutHint {{ color: {c['muted']}; }}"
+                f"#trimBar QPushButton#cutRemove {{ background: transparent; border: none; padding: 0; border-radius: 3px; }}"
+                f"#trimBar QPushButton#cutRemove:hover {{ background: {c['card_hover']}; }}"
+            )
+            lbl.setStyleSheet("color:#ffcc00; font-weight:bold;")
+            self.lbl_trim_info.setStyleSheet(f"color: {c['muted']};")
+
+        restyle()
+        self._dyn_styles.append(restyle)
+        bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        bar.setVisible(False)
+        self._trim_bar = bar
+        return bar
+
+    def _refresh_draft_strip(self) -> None:
+        """Updates the cut strip pills and info label from staged/active cuts without changing the active timeline."""
+        n = max(int(self.project.frame_count or 1), 1)
+        cuts = self.project._clamped_cuts()
+        draft = list(self._draft_cuts)
+        tot = max(self.project.timeline_length(), 1)
+        trimmed = self.project.is_trimmed()
+        cur_seg = self.project.active_cut_at(self._tl_index) if draft == cuts else None
+        self.cut_strip.set_cuts(draft, active_idx=cur_seg[0] if cur_seg else None)
+        if draft != cuts and draft:
+            draft_tot = sum(b - a + 1 for a, b in draft)
+            self.lbl_trim_info.setText(
+                f"Staged: {draft_tot}f ({len(draft)} cut{'s' if len(draft) != 1 else ''}) — click Use as Timeline"
+            )
+        elif draft != cuts and not draft and trimmed:
+            self.lbl_trim_info.setText("Staged: Full clip — click Use as Timeline")
+        elif trimmed:
+            self.lbl_trim_info.setText(
+                f"Connected: {tot}f ({len(cuts)} cut{'s' if len(cuts) != 1 else ''}) of {n}f"
+            )
+        else:
+            self.lbl_trim_info.setText(f"Full clip ({n}f)")
+
+    @property
+    def _draft_cuts(self) -> list[tuple[int, int]]:
+        return self.project.draft_cuts
+
+    @_draft_cuts.setter
+    def _draft_cuts(self, cuts: list[tuple[int, int]]) -> None:
+        self.project.draft_cuts = list(cuts)
+
+    def _sync_trim_bar_bounds(self, sync_draft: bool = True) -> None:
+        """Updates From/To spinboxes, virtual slider range, cut strip, and bar visibility."""
+        if not hasattr(self, "_trim_bar"):
+            return
+        n = max(int(self.project.frame_count or 1), 1)
+        last_disp = FIRST_FRAME + n - 1
+        cuts = self.project._clamped_cuts()
+        if sync_draft:
+            self._draft_cuts = list(cuts)
+        for sp in (self.spin_trim_in, self.spin_trim_out):
+            sp.blockSignals(True)
+            sp.setRange(FIRST_FRAME, last_disp)
+            sp.blockSignals(False)
+        src_cuts = self._draft_cuts if self._draft_cuts else cuts
+        if src_cuts:
+            self.spin_trim_in.setValue(FIRST_FRAME + src_cuts[-1][0])
+            self.spin_trim_out.setValue(FIRST_FRAME + src_cuts[-1][1])
+        else:
+            self.spin_trim_in.setValue(FIRST_FRAME)
+            self.spin_trim_out.setValue(last_disp)
+        tot = max(self.project.timeline_length(), 1)
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, tot - 1)
+        self._tl_index = min(max(self._tl_index, 0), tot - 1)
+        self.slider.setValue(self._tl_index)
+        self.slider.blockSignals(False)
+        self._refresh_draft_strip()
+        if self.project.is_trimmed() or bool(self._draft_cuts):
+            self._trim_bar.setVisible(True)
+            if hasattr(self, "btn_trim"):
+                self.btn_trim.setChecked(True)
+        elif not self._trim_bar.isVisible() and hasattr(self, "btn_trim"):
+            self.btn_trim.setChecked(False)
+
+    def _toggle_trim_bar(self) -> None:
+        if not hasattr(self, "_trim_bar"):
+            return
+        if self.project.frame_count <= 1 or self._is_still:
+            if hasattr(self, "btn_trim"):
+                self.btn_trim.setChecked(False)
+            return
+        show = not self._trim_bar.isVisible()
+        self._trim_bar.setVisible(show)
+        if hasattr(self, "btn_trim"):
+            self.btn_trim.setChecked(show)
+        if show:
+            self._sync_trim_bar_bounds()
+            self.spin_trim_in.setFocus()
+
+    def _read_trim_inputs(self, start_1based: int | None = None, end_1based: int | None = None) -> tuple[int, int]:
+        n = max(int(self.project.frame_count), 1)
+        if start_1based is None:
+            self.spin_trim_in.interpretText()
+            start_1based = self.spin_trim_in.value()
+        if end_1based is None:
+            self.spin_trim_out.interpretText()
+            end_1based = self.spin_trim_out.value()
+        a = max(0, min(int(start_1based) - FIRST_FRAME, n - 1))
+        b = max(a, min(int(end_1based) - FIRST_FRAME, n - 1))
+        return a, b
+
+    def _apply_trim_range(self, start_1based: int | None = None, end_1based: int | None = None) -> None:
+        """Applies staged cuts (or From–To range when no cuts are staged) as the active timeline."""
+        if self.project.frame_count <= 0:
+            return
+        n = int(self.project.frame_count)
+        if start_1based is not None or end_1based is not None:
+            a, b = self._read_trim_inputs(start_1based, end_1based)
+            self.project.trim_cuts = [] if (a == 0 and b == n - 1) else [(a, b)]
+            self._draft_cuts = list(self.project.trim_cuts)
+        elif self._draft_cuts:
+            self.project.trim_cuts = list(self._draft_cuts)
+        else:
+            a, b = self._read_trim_inputs()
+            self.project.trim_cuts = [] if (a == 0 and b == n - 1) else [(a, b)]
+            self._draft_cuts = list(self.project.trim_cuts)
+        self._tl_index = 0
+        self._sync_trim_bar_bounds(sync_draft=True)
+        self._show_timeline_index(0)
+        self._update_time_label()
+        self._autosave_timer.start(250)
+        if self.project.is_trimmed():
+            cuts = self.project._clamped_cuts()
+            tot = self.project.timeline_length()
+            self.statusBar().showMessage(
+                f"Active timeline: {tot} frames across {len(cuts)} cut{'s' if len(cuts) != 1 else ''}",
+                3500,
+            )
+        else:
+            self.statusBar().showMessage("Full timeline active", 2500)
+
+    def _add_trim_cut(self, start_1based: int | None = None, end_1based: int | None = None) -> None:
+        """Stages a cut segment (start..end) without changing the active timeline until Use as Timeline."""
+        if self.project.frame_count <= 0:
+            return
+        a, b = self._read_trim_inputs(start_1based, end_1based)
+        self._draft_cuts.append((a, b))
+        self._refresh_draft_strip()
+        self._autosave_timer.start(250)
+        self.statusBar().showMessage(
+            f"Staged cut {a + 1}–{b + 1} ({len(self._draft_cuts)} staged — click Use as Timeline)",
+            3500,
+        )
+
+    def _reorder_trim_cut(self, old_idx: int, new_idx: int) -> None:
+        """Reorders staged cuts during drag-and-drop without changing the active timeline yet."""
+        if not (0 <= old_idx < len(self._draft_cuts) and 0 <= new_idx < len(self._draft_cuts)) or old_idx == new_idx:
+            return
+        item = self._draft_cuts.pop(old_idx)
+        self._draft_cuts.insert(new_idx, item)
+        self._refresh_draft_strip()
+        self._autosave_timer.start(250)
+
+    def _remove_trim_cut(self, idx: int) -> None:
+        """Removes a staged cut pill without changing the active timeline until Use as Timeline."""
+        if 0 <= idx < len(self._draft_cuts):
+            self._draft_cuts.pop(idx)
+            self._refresh_draft_strip()
+            self._autosave_timer.start(250)
+
+    def _select_trim_cut(self, idx: int) -> None:
+        """Jumps playhead to the start of the clicked cut pill."""
+        if not (0 <= idx < len(self._draft_cuts)):
+            return
+        if self._draft_cuts == self.project._clamped_cuts() and self.project.is_trimmed():
+            offset = sum(b - a + 1 for a, b in self._draft_cuts[:idx])
+            self._show_timeline_index(offset)
+        else:
+            self._show_frame(self._draft_cuts[idx][0])
+
+    def _cancel_trim(self) -> None:
+        """Clears all staged and active cuts, restores the full timeline, and hides the trim bar."""
+        cur_src = self.canvas.current_frame
+        self._draft_cuts = []
+        self.project.trim_cuts = []
+        if hasattr(self, "_trim_bar"):
+            self._trim_bar.setVisible(False)
+        if hasattr(self, "btn_trim"):
+            self.btn_trim.setChecked(False)
+        self._tl_index = cur_src
+        self._sync_trim_bar_bounds()
+        self._show_frame(cur_src)
+        self._update_time_label()
+        self._autosave_timer.start(250)
+        self.statusBar().showMessage("Trim canceled — full timeline restored", 3000)
 
     def _build_compare_bar(self) -> QWidget:
         bar = QWidget()
@@ -8306,38 +9076,37 @@ class MainWindow(QMainWindow):
     # -----------------------------------------------------------------------
 
     def _build_notes_dock(self) -> None:
-        dock = QDockWidget("Review Notes", self)
-        dock.setObjectName("review_notes_dock")
-        dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(6, 6, 6, 6)
+        """Right-side Review Notes sidebar inside the main splitter, matching Shots."""
+        panel = QWidget()
+        panel.setObjectName("review_notes_panel")
+        panel.setMinimumWidth(180)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(6, 8, 6, 8)
         lay.setSpacing(6)
+
+        title_lbl = QLabel("Review Notes")
+        lay.addWidget(title_lbl)
+
         row = QHBoxLayout()
-        row.setSpacing(4)
-        btn_style = (
-            "QPushButton { background:#2b2b2b; color:#ddd; border:1px solid #4a4a4a; border-radius:6px; padding:4px 8px; }"
-            "QPushButton:hover { background:#3c3c3c; } QPushButton:pressed { background:#5285a6; color:white; }"
-        )
+        row.setSpacing(6)
+        btns: list[QPushButton] = []
         for text, tip, slot in (
             ("+ Note", "Add a note on this frame or a range [N]", lambda: self.add_text_note()),
-            ("Sheet…", "Export review sheet (CSV + HTML with thumbnails)", lambda: self.export_review_sheet()),
+            ("Export…", "Export review notes & frames (CSV + HTML sheet with thumbnails)", lambda: self.export_review_sheet()),
         ):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.setStatusTip(tip)
-            b.setStyleSheet(btn_style)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(slot)
             row.addWidget(b)
+            btns.append(b)
+        row.addStretch(1)
         lay.addLayout(row)
+
         self.notes_list = QListWidget()
         self.notes_list.setWordWrap(True)
-        self.notes_list.setStyleSheet(
-            "QListWidget { background:#1e1e22; color:#e6e6ea; border:1px solid #3a3a42; border-radius:6px; }"
-            "QListWidget::item { padding:6px 4px; border-bottom:1px solid #2c2c33; }"
-            "QListWidget::item:selected { background:#2f4a5c; color:white; }"
-        )
         self.notes_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.notes_list.customContextMenuRequested.connect(self._notes_context_menu)
         self.notes_list.itemClicked.connect(self._notes_jump)
@@ -8345,16 +9114,46 @@ class MainWindow(QMainWindow):
         self.notes_list.itemDoubleClicked.connect(lambda it: self._edit_text_note(it.data(Qt.ItemDataRole.UserRole)))
         self.notes_list.installEventFilter(self)
         lay.addWidget(self.notes_list, 1)
+
         hint = QLabel("Click = jump · Double-click = edit · Del = remove")
-        hint.setStyleSheet("color:#777; font-size:10px;")
         lay.addWidget(hint)
-        dock.setWidget(body)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-        self.notes_dock = dock
+
+        def restyle_notes() -> None:
+            c = self._colors()
+            panel.setStyleSheet(f"QWidget#review_notes_panel {{ background: {c['panel']}; }}")
+            title_lbl.setStyleSheet(f"color: {c['subtext']}; font-weight: 600; font-size: 12px; padding: 2px 2px;")
+            for idx_b, b in enumerate(btns):
+                if idx_b == 0:
+                    b.setStyleSheet(
+                        f"QPushButton {{ background: {c['accent']}; color: white; border: 1px solid #5b82ff; border-radius: 7px; padding: 5px 8px; font-weight: 600; }}"
+                        "QPushButton:hover { background: #4c74ff; }"
+                    )
+                else:
+                    b.setStyleSheet(
+                        f"QPushButton {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['border']}; border-radius: 7px; padding: 5px 8px; }}"
+                        f"QPushButton:hover {{ background: {c['card_hover']}; }}"
+                    )
+            self.notes_list.setStyleSheet(
+                f"QListWidget {{ background: {c['list_bg']}; border: 1px solid {c['border']};"
+                f" border-radius: 8px; color: {c['text']}; outline: none; font-size: 12px; padding: 4px; }}"
+                f"QListWidget::item {{ padding: 6px 8px; border-radius: 6px; margin-bottom: 2px; }}"
+                f"QListWidget::item:selected {{ background: {c['accent']}; color: white; }}"
+                f"QListWidget::item:hover:!selected {{ background: {c['card_hover']}; }}"
+            )
+            hint.setStyleSheet(f"color: {c['muted']}; font-size: 10px;")
+
+        restyle_notes()
+        self._dyn_styles.append(restyle_notes)
+
+        self.notes_panel = panel
+        self.notes_dock = panel  # compatibility alias
+        self.splitter.addWidget(panel)
+        self.splitter.setStretchFactor(self.splitter.indexOf(panel), 0)
+
         visible = bool(self._settings.get("notes_panel", False))
-        dock.setVisible(visible)
-        self.act_notes_panel.setChecked(visible)
-        dock.visibilityChanged.connect(self._notes_dock_visibility)
+        panel.setVisible(visible)
+        self._notes_dock_visibility(visible)
+        self._apply_queue_layout()
         self._rebuild_notes_list()
 
     def _notes_dock_visibility(self, vis: bool) -> None:
@@ -8364,12 +9163,23 @@ class MainWindow(QMainWindow):
             self.act_notes_panel.blockSignals(True)
             self.act_notes_panel.setChecked(bool(vis))
             self.act_notes_panel.blockSignals(False)
+        btn = getattr(self, "btn_toggle_notes", None)
+        if btn is not None:
+            btn.blockSignals(True)
+            btn.setChecked(bool(vis))
+            btn.setIcon(make_tool_icon("sidebar_right", on=bool(vis)))
+            btn.blockSignals(False)
 
     def _toggle_notes_dock(self, show: bool | None = None) -> None:
-        if not hasattr(self, "notes_dock"):
+        if not hasattr(self, "notes_panel"):
             return
-        show = (not self.notes_dock.isVisible()) if show is None else bool(show)
-        self.notes_dock.setVisible(show)
+        show = (not self.notes_panel.isVisible()) if show is None else bool(show)
+        self.notes_panel.setVisible(show)
+        self._notes_dock_visibility(show)
+        self._apply_queue_layout()
+        if hasattr(self, "splitter"):
+            cur_q = self.queue_panel.width() if self.queue_visible else 0
+            self.splitter.setSizes(self._splitter_sizes(cur_q if not self.queue_minimized else 32, minimum=32 if self.queue_minimized else 140))
         self._settings["notes_panel"] = show
         self._schedule_save()
 
@@ -8518,6 +9328,9 @@ class MainWindow(QMainWindow):
             return []
         self.canvas._end()
         frames = sorted(set(self.project.annotated_frames()) | {int(n["start"]) for n in self.project.text_notes})
+        if self.project.is_trimmed():
+            cuts = self.project._clamped_cuts()
+            frames = [f for f in frames if any(a <= f <= b for a, b in cuts)]
         if not frames:
             QMessageBox.information(self, "Export frames", "No drawn or noted frames to export yet.")
             return []
@@ -8698,12 +9511,25 @@ class MainWindow(QMainWindow):
         f = self.canvas.current_frame
         n = max(self.project.frame_count - 1, 0)
         fps = self.project.fps or 24.0
+        trimmed = self.project.is_trimmed()
         if self.time_mode == "frames":
-            self.lbl_time.setText(f"Frame {f + start} / {n + start}")
-            self.canvas.frame_overlay_text = f"{f + start}"
+            if trimmed:
+                tot = max(self.project.timeline_length(), 1)
+                tl_disp = self._tl_index + start
+                src_disp = f + start
+                self.lbl_time.setText(f"Frame {tl_disp} / {tot} (src {src_disp})")
+                self.canvas.frame_overlay_text = f"{tl_disp} ({src_disp})"
+            else:
+                self.lbl_time.setText(f"Frame {f + start} / {n + start}")
+                self.canvas.frame_overlay_text = f"{f + start}"
         else:
-            t = format_time(f, fps)
-            self.lbl_time.setText(f"{t}  /  {format_time(n, fps)}")
+            if trimmed:
+                tot = max(self.project.timeline_length() - 1, 0)
+                t = format_time(max(0, self._tl_index), fps)
+                self.lbl_time.setText(f"{t}  /  {format_time(tot, fps)}")
+            else:
+                t = format_time(f, fps)
+                self.lbl_time.setText(f"{t}  /  {format_time(n, fps)}")
             self.canvas.frame_overlay_text = t
         if getattr(self.canvas, "frame_overlay", False):
             self.canvas.update()
@@ -9593,10 +10419,10 @@ Start-Sleep -Milliseconds 80
             self.btn_play.setIcon(self._play_icon(False))
             if self._player is not None:
                 self._player.pause()
-        self._show_frame(v)
+        self._show_timeline_index(v)
 
     def _step(self, d: int) -> None:
-        self._show_frame(self.canvas.current_frame + d)
+        self._show_timeline_index(self._tl_index + d)
 
     def _audio_clock(self) -> bool:
         if not self.audio_on or self._player is None:
@@ -9655,14 +10481,12 @@ Start-Sleep -Milliseconds 80
                 self._player.pause()
 
     def _tick(self) -> None:
-        if self._audio_clock():
+        trimmed = self.project.is_trimmed()
+        tot = self.project.timeline_length()
+        if not trimmed and self._audio_clock():
             fps = max(self.project.fps, 0.001)
             frame = int(self._player.position() * fps / 1000.0)
             last = max(self.project.frame_count - 1, 0)
-            # Some backends park at EndOfMedia without position() ever passing
-            # the last frame — treat that as end-of-video for looping too.
-            # Others cap position() exactly at duration without ever raising
-            # EndOfMedia, so also flag 'close enough to the end'.
             try:
                 from PySide6.QtMultimedia import QMediaPlayer as _QMP
                 pos = int(self._player.position())
@@ -9675,7 +10499,7 @@ Start-Sleep -Milliseconds 80
             if frame > last or at_end:
                 if self.loop:
                     self._player.setPosition(0)
-                    self._show_frame(0)
+                    self._show_timeline_index(0)
                 else:
                     self.playing = False
                     self.play_timer.stop()
@@ -9683,13 +10507,13 @@ Start-Sleep -Milliseconds 80
                     self._player.pause()
                 return
             if frame != self.canvas.current_frame:
-                self._show_frame(frame)
+                self._show_timeline_index(frame)
             return
-        nxt = self.canvas.current_frame + 1
-        if nxt >= self.project.frame_count:
-            if self.loop and self.project.frame_count > 0:
-                self._show_frame(0)
-                if self.audio_on and self._player is not None:
+        nxt = self._tl_index + 1
+        if nxt >= tot:
+            if self.loop and tot > 0:
+                self._show_timeline_index(0)
+                if not trimmed and self.audio_on and self._player is not None:
                     self._player.setPosition(0)
                     self._player.play()
             else:
@@ -9699,7 +10523,7 @@ Start-Sleep -Milliseconds 80
                 if self._player is not None:
                     self._player.pause()
             return
-        self._show_frame(nxt)
+        self._show_timeline_index(nxt)
 
     def export_video(self) -> None:
         if not self.project.path and not getattr(self.canvas, "is_board", False):
@@ -9730,6 +10554,7 @@ Start-Sleep -Milliseconds 80
         self._progress = QProgressDialog("Exporting…", "Hide", 0, 100, self)
         self._progress.setWindowModality(Qt.WindowModality.WindowModal)
         self._progress.setMinimumDuration(0)
+        trim_cuts = self.project._clamped_cuts() if self.project.is_trimmed() else None
         self._worker = ExportWorker(
             self.project.path, self.project, path,
             export_audio=self.export_audio, antialias=bool(self.canvas.antialias),
@@ -9738,6 +10563,7 @@ Start-Sleep -Milliseconds 80
             clip_opacity=float(getattr(self.canvas, "clip_opacity", 1.0)),
             fade_color=str(getattr(self.canvas, "fade_color", QColor("#ffffff")).name(QColor.NameFormat.HexRgb)) if hasattr(getattr(self.canvas, "fade_color", None), "name") else str(getattr(self.canvas, "fade_color", "#ffffff")),
             notes_opacity=float(getattr(self.canvas, "notes_opacity", 1.0)),
+            cuts=trim_cuts,
         )
         self._worker.progress.connect(self._progress.setValue)
         self._worker.failed.connect(self._export_fail)
@@ -10021,8 +10847,14 @@ Start-Sleep -Milliseconds 80
             ok = self._open_video_path(proj.path, strokes=proj.strokes)
         if ok:
             self.project.text_notes = list(proj.text_notes)
+            self.project.trim_cuts = list(getattr(proj, "trim_cuts", []))
+            self.project.draft_cuts = list(getattr(proj, "draft_cuts", self.project.trim_cuts))
             if proj.fps_override:
                 self._apply_fps(float(proj.fps_override), remember=False)
+            self._tl_index = 0
+            self._sync_trim_bar_bounds(sync_draft=False)
+            if self.project.is_trimmed():
+                self._show_timeline_index(0)
             self._refresh_marks()
             self.project.scene_path = path
             self.project.user_saved = not is_autosave_name(path)
@@ -10249,7 +11081,14 @@ Start-Sleep -Milliseconds 80
         is_board = bool(getattr(self.canvas, "is_board", False)) and not self.project.path
         if not self.project.path and not is_board:
             return
-        if not self.project.annotated_frames() and not self.project.text_notes and not self.project.user_saved:
+        if not (
+            self.project.annotated_frames()
+            or self.project.text_notes
+            or self.project.is_trimmed()
+            or self.project.draft_cuts
+            or self.project.user_saved
+            or self.project.scene_path
+        ):
             return
         if (
             self.project.user_saved
@@ -10411,6 +11250,11 @@ def _apply_recv_payload(w: "MainWindow", payload: str, fallback_behavior: str = 
 
 def main() -> None:
     """Application main entry point."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("InkIt.App")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName("InkIt")
     app.setApplicationVersion(__version__)

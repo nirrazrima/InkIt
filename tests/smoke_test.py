@@ -499,7 +499,170 @@ def test_version(w, tmp: Path, qapp) -> None:
           and "'FileVersion', '%d.%d.%d.%d'" % V.VERSION_TUPLE in res, "spec builds exe version resource from version.py")
 
 
-FEATURE_TESTS = [test_version, test_value_controls, test_frame_accurate_seek, test_first_frame_is_one, test_text_notes, test_sequences_fps_frames, test_compare]
+def test_trim_timeline(w: app.MainWindow, tmp: Path, qapp: QApplication) -> None:
+    clip = tmp / "shot_test.mp4"
+    check(w._open_video_path(str(clip)), "trim: open 48f clip")
+    w.project.strokes.clear()
+    # Add a drawing outside the trim range (frame index 2) and one inside (index 15)
+    w.project.strokes_at(2).append(app.Stroke(color="#00ff00", base_width=4.0, points=[app.Point(0.2, 0.2, 1.0)]))
+    w.project.strokes_at(15).append(app.Stroke(color="#ff0000", base_width=4.0, points=[app.Point(0.4, 0.4, 1.0)]))
+
+    # Apply non-destructive trim via the actual UI spinboxes + button click (1-based 10..25 -> 0-based 9..24)
+    w._toggle_trim_bar()
+    w.spin_trim_in.setValue(10)
+    w.spin_trim_out.setValue(25)
+    w.btn_trim_apply.click()
+    check(w.project.is_trimmed() and w.project.active_range() == (9, 24), "trim: active_range (9, 24)")
+    check(w.slider.minimum() == 0 and w.slider.maximum() == 15, "trim: virtual slider scoped to 0..15")
+    w._show_frame(0)
+    check(w.canvas.current_frame == 9, "trim: clamps below start to 9")
+    w._show_frame(47)
+    check(w.canvas.current_frame == 24, "trim: clamps above end to 24")
+    w._show_frame(9)
+    check(w.lbl_time.text() == "Frame 1 / 16 (src 10)", f"trim: label ({w.lbl_time.text()})")
+
+    # Non-linear multi-cut: 1-10 -> 35-45 -> 15-20 (10 + 11 + 6 = 27 frames)
+    # Staging cuts + reordering must NOT alter the active timeline until Use as Timeline is clicked
+    w._cancel_trim()
+    w._toggle_trim_bar()
+    w._add_trim_cut(1, 10)
+    w._add_trim_cut(35, 45)
+    w._add_trim_cut(15, 20)
+    check(not w.project.is_trimmed() and w.project.timeline_length() == 48 and w.slider.maximum() == 47,
+          "trim: staging cuts does not change active timeline yet")
+    check(len(w._draft_cuts) == 3, f"trim: 3 cuts staged (got {len(w._draft_cuts)})")
+
+    # Drag-and-drop reorder while staged: move cut 2 (15-20) to index 0
+    w._reorder_trim_cut(2, 0)
+    check(w._draft_cuts == [(14, 19), (0, 9), (34, 44)], f"trim: reordered staged cuts ({w._draft_cuts})")
+    check(w.project.timeline_length() == 48, "trim: reorder keeps active timeline unchanged until Use as Timeline")
+
+    # Now click Use as Timeline to commit the staged non-linear cuts
+    w.btn_trim_apply.click()
+    check(w.project.timeline_length() == 27, f"trim: non-linear 3-cut length 27 (got {w.project.timeline_length()})")
+    check(w.project.trim_cuts == [(14, 19), (0, 9), (34, 44)], f"trim: applied cuts ({w.project.trim_cuts})")
+    check(w.project.timeline_to_source(0) == 14 and w.project.timeline_to_source(6) == 0 and w.project.timeline_to_source(16) == 34,
+          "trim: non-linear timeline maps 15-20 -> 1-10 -> 35-45")
+
+    # Save & reopen .inkit scene preserves trim_cuts + all drawings (non-destructive)
+    sc = tmp / "trimmed.inkit"
+    sc.write_text(json.dumps(w.project.to_json(), indent=2), encoding="utf-8")
+    w._open_scene_path(str(sc))
+    check(w.project.is_trimmed() and w.project.trim_cuts == [(14, 19), (0, 9), (34, 44)], "trim: scene round-trip restores multi-cut order")
+    check(w.project.annotated_frames() == [2, 15], "trim: scene keeps drawings outside range")
+
+    # Export respects non-linear cut sequence (27 frames)
+    out_mp4 = tmp / "trimmed_export.mp4"
+    done = []
+    ew = app.ExportWorker(str(clip), w.project, str(out_mp4), export_audio=False, cuts=w.project._clamped_cuts())
+    ew.finished_ok.connect(lambda p: done.append(p))
+    ew.run()
+    check(done == [str(out_mp4)] and out_mp4.is_file(), "trim: export finished")
+    vr = app.VideoReader()
+    cnt, _fps, _w, _h = vr.open(str(out_mp4))
+    vr.close()
+    check(cnt == 27, f"trim: exported video has 27 frames (got {cnt})")
+
+    # Cancel trim restores full timeline and hides bar
+    w._cancel_trim()
+    check(not w.project.is_trimmed() and not w._trim_bar.isVisible(), "trim: cancel clears trim and hides bar")
+    check(w.slider.minimum() == 0 and w.slider.maximum() == 47, "trim: cancel restores full slider 0..47")
+    check(w.project.annotated_frames() == [2, 15], "trim: cancel keeps all drawings intact")
+
+    # Autosave works for trim/staged cuts even with zero drawings or text notes
+    autosave_dir = tmp / "autosaves"
+    autosave_dir.mkdir(exist_ok=True)
+    prev_autosave_dir = w._settings.get("autosave_dir", "")
+    w._settings["autosave_dir"] = str(autosave_dir)
+    try:
+        check(w._open_video_path(str(clip)), "trim autosave: reopen clean clip")
+        w.project.strokes.clear()
+        w.project.text_notes.clear()
+        w._toggle_trim_bar()
+        w._add_trim_cut(2, 11)
+        w._add_trim_cut(20, 30)
+        w._autosave_notes()
+        autosave_file = autosave_dir / "shot_test_autosave.inkit"
+        check(autosave_file.is_file(), "trim autosave: staged cuts trigger autosave without drawings")
+        saved_data = json.loads(autosave_file.read_text(encoding="utf-8"))
+        check(saved_data.get("draft_cuts") == [[1, 10], [19, 29]], f"trim autosave: saves draft_cuts ({saved_data.get('draft_cuts')})")
+
+        w.btn_trim_apply.click()
+        w._autosave_notes()
+        saved_data = json.loads(autosave_file.read_text(encoding="utf-8"))
+        check(saved_data.get("trim_cuts") == [[1, 10], [19, 29]], f"trim autosave: saves trim_cuts ({saved_data.get('trim_cuts')})")
+
+        w._open_scene_path(str(autosave_file))
+        check(w.project.trim_cuts == [(1, 10), (19, 29)] and w._draft_cuts == [(1, 10), (19, 29)],
+              "trim autosave: reopening autosave restores cuts")
+    finally:
+        w._settings["autosave_dir"] = prev_autosave_dir
+
+
+def test_shot_list_autoselect(w: app.MainWindow, tmp: Path, qapp: QApplication) -> None:
+    clip = tmp / "shot_test.mp4"
+    w._queue_clear()
+    check(w.queue_index == -1 and w.queue_list.count() == 0, "shot list: cleared")
+    w._append_to_queue([str(clip)])
+    check(w.queue_index == 0 and w.queue_list.currentRow() == 0,
+          f"shot list: adding file auto-selects first item (idx={w.queue_index}, row={w.queue_list.currentRow()})")
+
+
+def test_sidebar_toggles(w: app.MainWindow, tmp: Path, qapp: QApplication) -> None:
+    check([a.text() for a in w.menuBar().actions()] == ["File", "Edit", "View", "Help"],
+          f"menus: File, Edit, View, Help order ({[a.text() for a in w.menuBar().actions()]})")
+    check(not hasattr(w, "_top_subbar") and not hasattr(w, "btn_q_title"),
+          "sidebar: no second top bar and Shots minimize button removed")
+    check(w.menuBar().cornerWidget(app.Qt.Corner.TopLeftCorner) is not None
+          and w.menuBar().cornerWidget(app.Qt.Corner.TopRightCorner) is not None,
+          "sidebar: Shots toggle left of File, Review Notes toggle on right")
+    check("always_on_top" in app.DEFAULT_SHORTCUTS and "always_on_top" in app.ACTION_LABELS and "always_on_top" in w._actions,
+          f"shortcut: always_on_top registered ({app.DEFAULT_SHORTCUTS.get('always_on_top')})")
+    check(w.splitter.indexOf(w.notes_panel) >= 0, "sidebar: Review Notes lives inside main splitter")
+    was_notes = w.notes_panel.isVisible()
+    w.btn_toggle_notes.click()
+    check(w.notes_panel.isVisible() == (not was_notes) and w.btn_toggle_notes.isChecked() == (not was_notes),
+          "sidebar: right toggle flips Review Notes visibility")
+    w.btn_toggle_notes.click()
+    check(w.notes_panel.isVisible() == was_notes and w.btn_toggle_notes.isChecked() == was_notes,
+          "sidebar: right toggle restores Review Notes visibility")
+    was_vis = w.queue_panel.isVisible()
+    w.btn_toggle_shots.click()
+    check(w.queue_panel.isVisible() == (not was_vis), "sidebar: left toggle flips Shots visibility")
+    w.btn_toggle_shots.click()
+    check(w.queue_panel.isVisible() == was_vis, "sidebar: left toggle restores Shots visibility")
+
+
+def test_canvas_flip(w: app.MainWindow, tmp: Path, qapp: QApplication) -> None:
+    clip = tmp / "shot_test.mp4"
+    check(w._open_video_path(str(clip)), "flip: open clip")
+    w.canvas._dst = app.QRectF(100, 50, 400, 200)
+    # Normal: top-left (100, 50) -> (0, 0)
+    n0 = w.canvas._to_norm(app.QPointF(100, 50))
+    check(abs(n0.x() - 0.0) < 1e-6 and abs(n0.y() - 0.0) < 1e-6, "flip: unflipped _to_norm")
+
+    # Flip horizontal (Left/Right)
+    w.btn_flip_h.click()
+    check(w.canvas.flip_h and not w.canvas.flip_v and w.act_flip_h.isChecked(), "flip: horizontal toggle on")
+    nh = w.canvas._to_norm(app.QPointF(100, 50))
+    check(abs(nh.x() - 1.0) < 1e-6 and abs(nh.y() - 0.0) < 1e-6, "flip: horizontal mirrors X")
+    sh = w.canvas._norm_to_screen(app.Point(1.0, 0.0, 1.0), w.canvas._dst)
+    check(abs(sh.x() - 100.0) < 1e-6 and abs(sh.y() - 50.0) < 1e-6, "flip: horizontal _norm_to_screen round-trip")
+
+    # Flip vertical (Up/Down) while horizontal is still active
+    w.btn_flip_v.click()
+    check(w.canvas.flip_h and w.canvas.flip_v and w.act_flip_v.isChecked(), "flip: both directions active")
+    nb = w.canvas._to_norm(app.QPointF(100, 50))
+    check(abs(nb.x() - 1.0) < 1e-6 and abs(nb.y() - 1.0) < 1e-6, "flip: both mirror X and Y")
+
+    # Reset both
+    w.act_flip_h.trigger()
+    w.act_flip_v.trigger()
+    check(not w.canvas.flip_h and not w.canvas.flip_v and not w.btn_flip_h.isChecked() and not w.btn_flip_v.isChecked(),
+          "flip: both reset via actions")
+
+
+FEATURE_TESTS = [test_version, test_value_controls, test_frame_accurate_seek, test_first_frame_is_one, test_text_notes, test_sequences_fps_frames, test_compare, test_trim_timeline, test_shot_list_autoselect, test_sidebar_toggles, test_canvas_flip]
 
 
 def main() -> int:
